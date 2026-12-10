@@ -168,6 +168,21 @@ fn start_effect_loop(state: SharedState, tx: FrameSender) {
             let now = std::time::Instant::now();
             let raw_delta = (now - s.last_update).as_secs_f32();
             s.last_update = now;
+
+            // Sleep/hibernate detection. A large gap means the controller may
+            // have dropped back to its firmware effect while the HID handle
+            // still looks healthy. Re-run the takeover so the next frame is
+            // actually visible instead of being ignored.
+            if raw_delta > 2.0 {
+                println!("[server] Resume detected — re-asserting LampArray host control...");
+                if let Err(e) = s.controller.force_takeover() {
+                    eprintln!("[server] Re-takeover after resume failed: {}", e);
+                }
+                if let Some(ref mut effect) = s.current_effect {
+                    effect.start();
+                }
+            }
+
             let delta = raw_delta.min(0.1); // clamp to avoid huge jumps on resume
             let time = (now - s.start_time).as_secs_f32();
 
@@ -189,6 +204,43 @@ fn start_effect_loop(state: SharedState, tx: FrameSender) {
         }
     });
 }
+
+/// On SIGTERM/SIGINT, hand the keyboard back to its firmware before exiting.
+///
+/// Without this the process is terminated by systemd without unwinding, so the
+/// controller stays in "host controlled" mode. Across a shutdown the ITE
+/// firmware can then restart its own effect while the control flag is still 0,
+/// which is exactly the stale state that makes the next boot's takeover fail.
+#[cfg(unix)]
+fn spawn_shutdown_handler(ctrl: SharedState) {
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        tokio::select! {
+            _ = sigterm.recv() => {},
+            _ = sigint.recv() => {},
+        }
+
+        println!("[server] Shutting down — handing keyboard back to firmware...");
+        {
+            let mut s = ctrl.lock().unwrap();
+            let _ = s.controller.release_to_firmware();
+        }
+        std::process::exit(0);
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_shutdown_handler(_ctrl: SharedState) {}
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
@@ -486,6 +538,10 @@ async fn main() {
     }));
 
     let (frame_tx, _) = broadcast::channel::<Vec<Color>>(4);
+
+    // Hand control back to the firmware on clean shutdown so the controller
+    // does not keep a stale host-control flag for the next boot.
+    spawn_shutdown_handler(ctrl_state.clone());
 
     // Start key listener (for typing-reactive effects & global hotkey shortcuts)
     rgb_backend::input_handler::start_key_listener();

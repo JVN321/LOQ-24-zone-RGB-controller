@@ -56,31 +56,51 @@ fn main() {
     println!(" 1. Querying LampArrayAttributesReport (Report 0x01)...");
     let mut buf1 = [0u8; 64];
     buf1[0] = 0x01;
-    match device.get_feature_report(&mut buf1) {
-        Ok(n) => println!("    ✓ Received LampArray attributes ({} bytes)", n),
-        Err(e) => eprintln!("    ⚠️ Warning querying Report 0x01: {}", e),
+    let lamp_count = match device.get_feature_report(&mut buf1) {
+        Ok(n) => {
+            println!("    ✓ Received LampArray attributes ({} bytes)", n);
+            if n >= 3 {
+                u16::from_le_bytes([buf1[1], buf1[2]]).clamp(1, 24)
+            } else {
+                24
+            }
+        }
+        Err(e) => {
+            eprintln!("    ⚠️ Warning querying Report 0x01: {}", e);
+            24
+        }
+    };
+    thread::sleep(Duration::from_millis(15));
+
+    // Step 2: Request attributes for the complete lamp map (Report 0x02 -> 0x03)
+    println!(" 2. Requesting attributes for all {} lamps (Report 0x02 -> 0x03)...", lamp_count);
+    for lamp in 0..lamp_count {
+        let req2 = vec![0x02, (lamp & 0xff) as u8, (lamp >> 8) as u8];
+        if let Err(e) = device.send_feature_report(&req2) {
+            eprintln!("    ⚠️ Warning sending Report 0x02 for lamp {}: {}", lamp, e);
+        }
+        thread::sleep(Duration::from_millis(5));
+
+        let mut buf3 = [0u8; 64];
+        buf3[0] = 0x03;
+        let _ = device.get_feature_report(&mut buf3);
+        thread::sleep(Duration::from_millis(5));
     }
-    thread::sleep(Duration::from_millis(15));
 
-    // Step 2: Query LampAttributesRequestReport (Report 0x02 -> 0x03)
-    println!(" 2. Requesting Lamp 0 attributes (Report 0x02)...");
-    let req2 = vec![0x02, 0x00, 0x00];
-    if let Err(e) = device.send_feature_report(&req2) {
-        eprintln!("    ⚠️ Warning sending Report 0x02: {}", e);
-    }
-    thread::sleep(Duration::from_millis(15));
-
-    let mut buf3 = [0u8; 64];
-    buf3[0] = 0x03;
-    let _ = device.get_feature_report(&mut buf3);
-    thread::sleep(Duration::from_millis(15));
-
-    // Step 3: Send LampArrayControlReport (Report 0x06: AutonomousMode = 0)
-    println!(" 3. Sending LampArrayControlReport (Report 0x06: AutonomousMode = 0)...");
+    // Step 3: Force a real AutonomousMode 1 -> 0 transition (Report 0x06).
+    // Writing 0 alone is a no-op when the controller already thinks it is
+    // host-controlled but the firmware effect has taken the LEDs back.
+    println!(" 3. Forcing LampArrayControlReport transition 1 -> 0...");
+    let auto_on = vec![0x06, 0x01];
     let auto_off = vec![0x06, 0x00];
+    if let Err(e) = device.send_feature_report(&auto_on) {
+        eprintln!("❌ Failed to set AutonomousMode=1: {}", e);
+        std::process::exit(5);
+    }
+    thread::sleep(Duration::from_millis(20));
     match device.send_feature_report(&auto_off) {
         Ok(_) => {
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(20));
             println!("✅ Successfully disabled autonomous mode! Keyboard is now host-controlled.");
         }
         Err(e) => {

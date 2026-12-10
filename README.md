@@ -230,10 +230,21 @@ Under the USB HID LampArray specification (Usage Page `0x59`), **Autonomous Mode
 **Cold Boot / Hard Reset Discovery Requirement:**
 When the laptop undergoes a full hard reset or battery drain, the ITE 8258 controller boots into `STATE_UNINITIALIZED`. In this state, the firmware ignores standalone `0x06 0x00` control reports until the host performs the **LampArray Discovery Handshake Protocol**:
 1. Host queries **Report `0x01`** (`LampArrayAttributesReport`) -> Microcontroller transitions to `STATE_ATTRIBUTES_DISCOVERED`.
-2. Host queries **Report `0x02`/`0x03`** (`LampAttributesRequestReport`/`ResponseReport`) -> Microcontroller prepares lamp map.
-3. Host sends **Report `0x06`** (`[0x06, 0x00]`) -> Microcontroller unlocks and enters `STATE_HOST_CONTROLLED`.
+2. Host queries **Report `0x02`/`0x03`** (`LampAttributesRequestReport`/`ResponseReport`) for **every lamp** -> Microcontroller prepares the complete lamp map.
+3. Host sends **Report `0x06`** (`[0x06, 0x01]`, then `[0x06, 0x00]`) -> Microcontroller unlocks and enters `STATE_HOST_CONTROLLED`.
 
-`rgb-server` and `disable_autonomous` automatically execute this complete HID handshake, allowing Linux to unlock host control natively after cold boots without ever needing Windows Dynamic Lighting.
+`rgb-server` and `disable_autonomous` execute this complete handshake automatically, so Windows Dynamic Lighting is **not** required to unlock host control on Linux.
+
+### 1a. Why did booting Windows and toggling Dynamic Lighting seem to fix it?
+The ITE controller can end up in a **stale control state**: its internal `AutonomousMode` value is already `0`, but the lighting engine has fallen back to the firmware effect (for example after a shutdown, S4/hibernate, power-state change, or a Windows/Linux switch while standby power keeps the controller alive).
+
+Per the HID spec, writing `0` when the controller already believes it is host-controlled is a **no-op**, so Linux's `0x06 0x00` was silently ignored and the firmware kept painting over every frame. Toggling Windows Dynamic Lighting forced a real **`1 -> 0` transition**, which is why the Windows round-trip appeared to restore Linux control.
+
+The daemon now:
+- always forces a real **`0x06 0x01` -> `0x06 0x00`** transition during takeover (plus a retry), and
+- sends **`0x06 0x01`** on a clean shutdown so the next boot starts from a genuine firmware-controlled state.
+
+This makes the Windows Dynamic Lighting round-trip unnecessary.
 
 ### 2. Microcontroller Recovery from Upgrade Mode (`048d:89db`)
 If the ITE Tech keyboard controller receives malformed or unpadded packets, it may crash into fallback bootloader mode (`048d:89db ITE Upgrade Mode` in `lsusb`).

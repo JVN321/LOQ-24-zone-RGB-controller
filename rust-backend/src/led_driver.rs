@@ -133,9 +133,17 @@ impl LedController {
             {
                 self.device = api.open_path(device_info.path()).ok();
                 if self.device.is_some() {
-                    // Disable autonomous mode to take control of lighting
-                    if let Err(e) = self.set_autonomous_mode(false) {
-                        eprintln!("[LedController] Failed to disable autonomous mode: {}", e);
+                    // Run the full LampArray discovery and force a real
+                    // AutonomousMode 1 -> 0 transition to take control.
+                    match self.set_autonomous_mode(false) {
+                        Ok(()) => {
+                            println!("[LedController] Host control acquired (LampArray takeover).");
+                        }
+                        Err(e) => {
+                            eprintln!("[LedController] Failed to take host control: {}", e);
+                            self.device = None;
+                            return Err(e);
+                        }
                     }
                     return Ok(());
                 }
@@ -395,45 +403,94 @@ impl LedController {
     }
 
     /// Enable or disable the controller's autonomous (firmware-driven) lighting mode.
-    /// Setting this to false executes the full USB HID LampArray discovery handshake protocol
-    /// (LampArrayAttributesReport 0x01 query -> LampAttributesRequestReport 0x02 query -> LampArrayControlReport 0x06 set),
-    /// which unlocks host control even after a cold boot, battery drain, or full hardware reset.
+    ///
+    /// Taking host control does two things:
+    /// 1. Runs the USB HID LampArray discovery handshake (attributes report, then
+    ///    the lamp map for every lamp), which is what Windows Dynamic Lighting does.
+    /// 2. Forces a genuine `AutonomousMode: 1 -> 0` transition.
+    ///
+    /// The second step matters. The ITE 8258 can fall back to its firmware effect
+    /// while its internal LampArrayControlReport state still reads 0 (for example
+    /// after S4/hibernate, a power-state change, or a Windows/Linux switch while
+    /// standby power keeps the controller alive). Per the HID spec, writing 0 again
+    /// while the controller considers itself already host-controlled is a no-op, so
+    /// the firmware keeps painting over every frame. A real 1 -> 0 transition is the
+    /// only reliable way to reclaim the LEDs.
     pub fn set_autonomous_mode(&mut self, autonomous: bool) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("Not connected")?;
 
-        if !autonomous {
-            // --- FULL LAMPARRAY HANDSHAKE PROTOCOL ---
-            // Step 1: Query LampArrayAttributesReport (Report 0x01).
-            // This is required to transition the ITE 8258 microcontroller firmware state machine
-            // out of STATE_UNINITIALIZED (cold boot / battery drain state) into STATE_ATTRIBUTES_DISCOVERED.
-            let mut buf1 = [0u8; 64];
-            buf1[0] = 0x01;
-            let _ = device.get_feature_report(&mut buf1);
+        if autonomous {
+            // Hand the LEDs back to the firmware.
+            if let Err(e) = device.send_feature_report(&[0x06, 0x01]) {
+                self.device = None;
+                return Err(e.to_string());
+            }
             std::thread::sleep(std::time::Duration::from_millis(15));
-
-            // Step 2: Query LampAttributesRequestReport / ResponseReport (Report 0x02 -> 0x03) for Lamp 0.
-            let req2 = vec![0x02, 0x00, 0x00];
-            let _ = device.send_feature_report(&req2);
-            std::thread::sleep(std::time::Duration::from_millis(15));
-
-            let mut buf3 = [0u8; 64];
-            buf3[0] = 0x03;
-            let _ = device.get_feature_report(&mut buf3);
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            return Ok(());
         }
 
-        // Step 3: Send LampArrayControlReport (Report 0x06) to toggle AutonomousMode.
-        // 0x00 = Host-controlled (disable autonomous mode)
-        // 0x01 = Autonomous mode (firmware-driven)
-        let buf = vec![
-            0x06, // Report ID 6 (LampArrayControlReport)
-            if autonomous { 0x01 } else { 0x00 },
-        ];
-        if let Err(e) = device.send_feature_report(&buf) {
-            self.device = None;
-            return Err(e.to_string());
+        // --- FULL LAMPARRAY DISCOVERY HANDSHAKE ---
+        // Step 1: Query LampArrayAttributesReport (Report 0x01) to learn the lamp count.
+        // This moves the ITE firmware state machine out of STATE_UNINITIALIZED
+        // (cold boot / battery drain) into STATE_ATTRIBUTES_DISCOVERED.
+        let mut buf1 = [0u8; 64];
+        buf1[0] = 0x01;
+        let lamp_count = match device.get_feature_report(&mut buf1) {
+            Ok(n) if n >= 3 => {
+                u16::from_le_bytes([buf1[1], buf1[2]]).clamp(1, NUM_ZONES as u16)
+            }
+            _ => NUM_ZONES as u16,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Step 2: Request the attributes of every lamp (Report 0x02 -> 0x03).
+        // Windows Dynamic Lighting enumerates the complete lamp map before it
+        // takes control; doing the same avoids leaving the firmware half-initialized.
+        for lamp in 0..lamp_count {
+            let req = [0x02, (lamp & 0xff) as u8, (lamp >> 8) as u8];
+            if device.send_feature_report(&req).is_ok() {
+                let mut buf3 = [0u8; 64];
+                buf3[0] = 0x03;
+                let _ = device.get_feature_report(&mut buf3);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
+        // Step 3: Force a real 1 -> 0 transition on LampArrayControlReport (Report 0x06).
+        // 0x00 = Host-controlled, 0x01 = Autonomous mode.
+        // Retry once in case the first report lands while the firmware is still settling.
+        let mut last_err = String::from("Failed to disable autonomous mode");
+        for attempt in 0..2 {
+            match device.send_feature_report(&[0x06, 0x01]) {
+                Ok(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    match device.send_feature_report(&[0x06, 0x00]) {
+                        Ok(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            return Ok(());
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+
+        self.device = None;
+        Err(last_err)
+    }
+
+    /// Hand lighting control back to the keyboard firmware without closing the
+    /// HID handle. Used on daemon shutdown so the controller is not left in a
+    /// stale host-controlled state for the next boot.
+    pub fn release_to_firmware(&mut self) -> Result<(), String> {
+        let device = self.device.as_ref().ok_or("Not connected")?;
+        device
+            .send_feature_report(&[0x06, 0x01])
+            .map_err(|e| e.to_string())?;
         std::thread::sleep(std::time::Duration::from_millis(15));
         Ok(())
     }
